@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bigihit Secured Portal — Live Backend</title>
+<style>
+  :root { --navy:#1b2a4a; --navy-dark:#101a30; --gold:#b08d57; --bg:#f3f5f8; --card:#fff; --text:#1f2937; --muted:#6b7280; --border:#d1d5db; --ok:#166534; --ok-bg:#dcfce7; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif; background:var(--bg); color:var(--text); }
+  header { background:linear-gradient(135deg,var(--navy-dark),var(--navy)); color:#fff; border-bottom:4px solid var(--gold); padding:18px 24px; }
+  .wrap { max-width:960px; margin:0 auto; padding:0 16px; }
+  main.wrap { margin:24px auto 48px; }
+  .grid { display:grid; grid-template-columns:1.25fr 0.75fr; gap:20px; }
+  @media (max-width:800px){ .grid{ grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:6px; padding:20px; margin-bottom:18px; }
+  h2 { margin:0 0 12px; font-size:14px; text-transform:uppercase; color:var(--navy); border-left:4px solid var(--gold); padding-left:10px; }
+  .meta { display:grid; grid-template-columns:1fr 1fr; gap:10px; font-size:13px; }
+  .meta div { background:#f9fafb; border:1px solid #e5e7eb; padding:8px 10px; border-radius:4px; }
+  .meta span { display:block; font-size:10px; color:var(--muted); text-transform:uppercase; font-weight:700; }
+  button { background:var(--navy); color:#fff; border:none; padding:10px 16px; border-radius:4px; font-size:13px; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:0.5; cursor:not-allowed; }
+  button.secondary { background:#fff; color:var(--navy); border:1px solid var(--navy); }
+  textarea { width:100%; padding:8px 10px; border:1px solid var(--border); border-radius:4px; font-size:13px; margin-bottom:10px; font-family:inherit; }
+  .mono { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px; background:#0f172a; color:#a7f3d0; padding:12px; border-radius:4px; word-break:break-all; }
+  .banner { margin-top:10px; padding:10px 12px; border-radius:4px; background:var(--ok-bg); color:var(--ok); font-size:12.5px; display:none; }
+  .banner.show { display:block; }
+  ul { list-style:none; padding:0; margin:0; font-size:13px; }
+  li { padding:7px 0; border-bottom:1px solid #f1f5f9; display:flex; justify-content:space-between; }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+    <div>
+      <div style="font-size:18px;font-weight:700;letter-spacing:0.8px;">BIGIHIT SECURED MANAGEMENT TEAM</div>
+      <div style="font-size:12px;color:#d1d5db;">Live Custody &amp; Verification Backend • Protocol ID-2026-RUS</div>
+    </div>
+    <div id="api-status" style="border:1px solid var(--gold);padding:6px 12px;font-size:11px;font-weight:700;">CONNECTING...</div>
+  </div>
+</header>
+<main class="wrap">
+  <div class="card">
+    <h2>Consignment Ledger Summary</h2>
+    <div class="meta" id="meta-grid"></div>
+  </div>
+  <div class="grid">
+    <div>
+      <div class="card">
+        <h2>1. Verify Liveness (Server Challenge)</h2>
+        <button id="btn-verify" onclick="verifyLiveness()">Submit Liveness Proof</button>
+        <div class="banner" id="verify-banner"></div>
+      </div>
+      <div class="card">
+        <h2>2. Sign Receipt (Chained SHA-256)</h2>
+        <button id="btn-sign" onclick="signReceipt()" disabled>Sign &amp; Persist Receipt</button>
+        <div class="mono" id="token-box" style="margin-top:10px;">No receipt signed yet.</div>
+      </div>
+      <div class="card">
+        <h2>3. Log 72-Hour Inspection / Claim</h2>
+        <textarea id="claim-notes" rows="3" placeholder="Enter seal check or condition notes..."></textarea>
+        <button class="secondary" onclick="submitClaim()">Save Claim to Backend</button>
+        <div class="banner" id="claim-banner"></div>
+      </div>
+    </div>
+    <div>
+      <div class="card">
+        <h2>Ledger Counts &amp; Claims</h2>
+        <ul id="counts-list"></ul>
+        <div id="claims-list" style="margin-top:12px;font-size:12px;color:var(--muted);"></div>
+      </div>
+    </div>
+  </div>
+</main>
+<script>
+let activeChallengeId = null;
+let activeToken = null;
+
+async function refreshState() {
+  try {
+    const res = await fetch("/api/consignment");
+    const data = await res.json();
+    const c = data.consignment;
+    document.getElementById("api-status").textContent = "LIVE • " + c.sessionId;
+    document.getElementById("meta-grid").innerHTML = `
+      <div><span>Document ID</span><strong>${c.documentId}</strong></div>
+      <div><span>Manifest Ref</span><strong>${c.manifestRef}</strong></div>
+      <div><span>Consignee</span><strong>${c.consignee}</strong></div>
+      <div><span>Seal Ref</span><strong>${c.sealRef}</strong></div>
+    `;
+    document.getElementById("counts-list").innerHTML = `
+      <li><span>Liveness Checks</span><strong>${data.counts.livenessChecks}</strong></li>
+      <li><span>Signed Receipts</span><strong>${data.counts.receipts}</strong></li>
+      <li><span>Claims Logged</span><strong>${data.counts.claims}</strong></li>
+    `;
+    if (data.latestReceipt) {
+      activeToken = data.latestReceipt.token;
+      document.getElementById("token-box").textContent =
+        `${data.latestReceipt.token} (deadline: ${data.latestReceipt.disputeDeadline})`;
+    }
+    document.getElementById("claims-list").innerHTML = data.claims.length
+      ? data.claims.map(cl => `<div>• <strong>${cl.claimId}</strong>: ${cl.notes} (${cl.within72HourWindow ? "within 72h" : "past 72h"})</div>`).join("")
+      : "No claims recorded.";
+  } catch {
+    document.getElementById("api-status").textContent = "OFFLINE";
+  }
+}
+
+async function verifyLiveness() {
+  const clientNonce = "NONCE-" + Math.random().toString(36).slice(2, 10).toUpperCase();
+  const res = await fetch("/api/liveness/verify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clientNonce, depthScore: 0.98 })
+  });
+  const data = await res.json();
+  if (!res.ok) return alert(data.error || "Verification failed");
+  activeChallengeId = data.challengeId;
+  const b = document.getElementById("verify-banner");
+  b.textContent = `Challenge ${data.challengeId} recorded (digest ${data.proofDigest.slice(0, 16)}...)`;
+  b.classList.add("show");
+  document.getElementById("btn-sign").disabled = false;
+  refreshState();
+}
+
+async function signReceipt() {
+  if (!activeChallengeId) return;
+  const res = await fetch("/api/receipts/sign", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ challengeId: activeChallengeId })
+  });
+  const data = await res.json();
+  if (!res.ok) return alert(data.error || "Signing failed");
+  activeToken = data.token;
+  document.getElementById("token-box").textContent = `${data.token} (chainHash: ${data.chainHash.slice(0, 16)}...)`;
+  refreshState();
+}
+
+async function submitClaim() {
+  const notes = document.getElementById("claim-notes").value;
+  const res = await fetch("/api/claims", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ notes, receiptToken: activeToken })
+  });
+  const data = await res.json();
+  const b = document.getElementById("claim-banner");
+  b.textContent = `Logged ${data.claimId} (${data.escalationTier})`;
+  b.classList.add("show");
+  document.getElementById("claim-notes").value = "";
+  refreshState();
+}
+
+refreshState();
+</script>
+</body>
+</html>
