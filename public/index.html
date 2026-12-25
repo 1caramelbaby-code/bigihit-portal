@@ -18,6 +18,7 @@
   .meta { display:grid; grid-template-columns:1fr 1fr; gap:10px; font-size:13px; }
   .meta div { background:#f9fafb; border:1px solid #e5e7eb; padding:8px 10px; border-radius:4px; }
   .meta span { display:block; font-size:10px; color:var(--muted); text-transform:uppercase; font-weight:700; }
+  .btn-row { display:flex; gap:10px; flex-wrap:wrap; }
   button { background:var(--navy); color:#fff; border:none; padding:10px 16px; border-radius:4px; font-size:13px; font-weight:600; cursor:pointer; }
   button:disabled { opacity:0.5; cursor:not-allowed; }
   button.secondary { background:#fff; color:var(--navy); border:1px solid var(--navy); }
@@ -34,7 +35,7 @@
   <div class="wrap" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
     <div>
       <div style="font-size:18px;font-weight:700;letter-spacing:0.8px;">BIGIHIT SECURED MANAGEMENT TEAM</div>
-      <div style="font-size:12px;color:#d1d5db;">Live Custody &amp; Verification Backend • Protocol ID-2026-RUS</div>
+      <div style="font-size:12px;color:#d1d5db;">WebAuthn Biometric Portal • Protocol ID-2026-RUS</div>
     </div>
     <div id="api-status" style="border:1px solid var(--gold);padding:6px 12px;font-size:11px;font-weight:700;">CONNECTING...</div>
   </div>
@@ -47,8 +48,11 @@
   <div class="grid">
     <div>
       <div class="card">
-        <h2>1. Verify Liveness (Server Challenge)</h2>
-        <button id="btn-verify" onclick="verifyLiveness()">Submit Liveness Proof</button>
+        <h2>1. Biometric Verification (Passkey / WebAuthn)</h2>
+        <div class="btn-row">
+          <button class="secondary" onclick="registerPasskey()">Register Passkey</button>
+          <button id="btn-verify" onclick="verifyPasskey()">Verify with Face ID / Touch ID</button>
+        </div>
         <div class="banner" id="verify-banner"></div>
       </div>
       <div class="card">
@@ -76,6 +80,17 @@
 let activeChallengeId = null;
 let activeToken = null;
 
+function toBase64Url(buf) {
+  return btoa(String.fromCharCode(...new Uint8Array(buf)))
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64Url(str) {
+  const pad = "=".repeat((4 - (str.length % 4)) % 4);
+  const bin = atob((str + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
 async function refreshState() {
   try {
     const res = await fetch("/api/consignment");
@@ -89,7 +104,8 @@ async function refreshState() {
       <div><span>Seal Ref</span><strong>${c.sealRef}</strong></div>
     `;
     document.getElementById("counts-list").innerHTML = `
-      <li><span>Liveness Checks</span><strong>${data.counts.livenessChecks}</strong></li>
+      <li><span>Registered Passkeys</span><strong>${data.registeredPasskeys || 0}</strong></li>
+      <li><span>Biometric Checks</span><strong>${data.counts.livenessChecks}</strong></li>
       <li><span>Signed Receipts</span><strong>${data.counts.receipts}</strong></li>
       <li><span>Claims Logged</span><strong>${data.counts.claims}</strong></li>
     `;
@@ -106,21 +122,71 @@ async function refreshState() {
   }
 }
 
-async function verifyLiveness() {
-  const clientNonce = "NONCE-" + Math.random().toString(36).slice(2, 10).toUpperCase();
-  const res = await fetch("/api/liveness/verify", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ clientNonce, depthScore: 0.98 })
-  });
-  const data = await res.json();
-  if (!res.ok) return alert(data.error || "Verification failed");
-  activeChallengeId = data.challengeId;
-  const b = document.getElementById("verify-banner");
-  b.textContent = `Challenge ${data.challengeId} recorded (digest ${data.proofDigest.slice(0, 16)}...)`;
-  b.classList.add("show");
-  document.getElementById("btn-sign").disabled = false;
-  refreshState();
+async function registerPasskey() {
+  try {
+    const opts = await (await fetch("/api/webauthn/register/options", { method: "POST" })).json();
+    opts.challenge = fromBase64Url(opts.challenge);
+    opts.user.id = fromBase64Url(opts.user.id);
+    const cred = await navigator.credentials.create({ publicKey: opts });
+    const body = {
+      id: cred.id,
+      rawId: toBase64Url(cred.rawId),
+      type: cred.type,
+      response: {
+        clientDataJSON: toBase64Url(cred.response.clientDataJSON),
+        attestationObject: toBase64Url(cred.response.attestationObject),
+      },
+    };
+    const res = await fetch("/api/webauthn/register/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) return alert(data.error || "Registration failed");
+    const b = document.getElementById("verify-banner");
+    b.textContent = "Passkey registered on this device. Now tap Verify with Face ID / Touch ID.";
+    b.classList.add("show");
+    refreshState();
+  } catch (err) {
+    alert("Passkey registration cancelled or unsupported: " + err.message);
+  }
+}
+
+async function verifyPasskey() {
+  try {
+    const opts = await (await fetch("/api/webauthn/auth/options", { method: "POST" })).json();
+    if (opts.error) return alert(opts.error);
+    opts.challenge = fromBase64Url(opts.challenge);
+    opts.allowCredentials = (opts.allowCredentials || []).map((c) => ({ ...c, id: fromBase64Url(c.id) }));
+    const assertion = await navigator.credentials.get({ publicKey: opts });
+    const body = {
+      id: assertion.id,
+      rawId: toBase64Url(assertion.rawId),
+      type: assertion.type,
+      response: {
+        clientDataJSON: toBase64Url(assertion.response.clientDataJSON),
+        authenticatorData: toBase64Url(assertion.response.authenticatorData),
+        signature: toBase64Url(assertion.response.signature),
+        userHandle: assertion.response.userHandle ? toBase64Url(assertion.response.userHandle) : null,
+      },
+    };
+    const res = await fetch("/api/webauthn/auth/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) return alert(data.error || "Biometric verification failed");
+    activeChallengeId = data.challengeId;
+    const b = document.getElementById("verify-banner");
+    b.textContent = `Biometric verified: ${data.challengeId} (digest ${data.proofDigest.slice(0, 16)}...)`;
+    b.classList.add("show");
+    document.getElementById("btn-sign").disabled = false;
+    refreshState();
+  } catch (err) {
+    alert("Biometric verification cancelled or failed: " + err.message);
+  }
 }
 
 async function signReceipt() {
