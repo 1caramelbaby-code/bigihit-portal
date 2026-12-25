@@ -2,10 +2,20 @@ const express = require("express");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const {
+  generateRegistrationOptions,
+  verifyRegistrationResponse,
+  generateAuthenticationOptions,
+  verifyAuthenticationResponse,
+} = require("@simplewebauthn/server");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const DATA_FILE = path.join(__dirname, "ledger.json");
+
+const RP_NAME = "Bigihit Secured Portal";
+const RP_ID = process.env.RP_ID || "localhost";
+const ORIGIN = process.env.ORIGIN || `http://${RP_ID}:${PORT}`;
 
 app.use(express.json({ limit: "1mb" }));
 app.use(express.static(path.join(__dirname, "public")));
@@ -21,11 +31,15 @@ const INITIAL_LEDGER = {
     consignor: "JEON (via Bigihit Secured)",
     sealRef: "SEAL-88419-NX",
     disputeWindowHours: 72,
-    fees: { filing: 120, logistics: 1800, handling: 400 }
+    fees: { filing: 120, logistics: 1800, handling: 400 },
+  },
+  webauthn: {
+    currentChallenge: null,
+    credentials: [],
   },
   livenessChecks: [],
   receipts: [],
-  claims: []
+  claims: [],
 };
 
 function loadLedger() {
@@ -33,7 +47,9 @@ function loadLedger() {
     fs.writeFileSync(DATA_FILE, JSON.stringify(INITIAL_LEDGER, null, 2));
     return structuredClone(INITIAL_LEDGER);
   }
-  return JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
+  const parsed = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
+  parsed.webauthn = parsed.webauthn || { currentChallenge: null, credentials: [] };
+  return parsed;
 }
 
 function saveLedger(ledger) {
@@ -45,49 +61,116 @@ function sha256(input) {
 }
 
 app.get("/api/health", (req, res) => {
-  res.json({ ok: true, service: "bigihit-portal-backend", timestamp: new Date().toISOString() });
+  res.json({ ok: true, service: "bigihit-portal-backend", rpId: RP_ID, timestamp: new Date().toISOString() });
 });
 
 app.get("/api/consignment", (req, res) => {
   const ledger = loadLedger();
   res.json({
     consignment: ledger.consignment,
+    registeredPasskeys: ledger.webauthn.credentials.length,
     counts: {
       livenessChecks: ledger.livenessChecks.length,
       receipts: ledger.receipts.length,
-      claims: ledger.claims.length
+      claims: ledger.claims.length,
     },
     latestReceipt: ledger.receipts[ledger.receipts.length - 1] || null,
-    claims: ledger.claims
+    claims: ledger.claims,
   });
 });
 
-app.post("/api/liveness/verify", (req, res) => {
-  const { clientNonce, depthScore } = req.body || {};
-  if (!clientNonce || typeof clientNonce !== "string") {
-    return res.status(400).json({ error: "clientNonce is required" });
-  }
-  const score = typeof depthScore === "number" ? depthScore : 0.98;
-  if (score < 0.85) {
-    return res.status(422).json({ error: "Liveness depth threshold not met" });
-  }
-
+app.post("/api/webauthn/register/options", async (req, res) => {
   const ledger = loadLedger();
-  const challengeId = "LIVENESS-" + crypto.randomBytes(6).toString("hex").toUpperCase();
-  const issuedAt = new Date().toISOString();
-  const proofDigest = sha256(
-    `${ledger.consignment.sessionId}|${ledger.consignment.consignee}|${clientNonce}|${score}|${issuedAt}`
-  );
+  const options = await generateRegistrationOptions({
+    rpName: RP_NAME,
+    rpID: RP_ID,
+    userName: ledger.consignment.consignee,
+    attestationType: "none",
+    authenticatorSelection: {
+      residentKey: "preferred",
+      userVerification: "required",
+    },
+  });
+  ledger.webauthn.currentChallenge = options.challenge;
+  saveLedger(ledger);
+  res.json(options);
+});
 
-  const record = {
-    challengeId,
-    sessionId: ledger.consignment.sessionId,
-    consignee: ledger.consignment.consignee,
-    clientNonce,
-    depthScore: score,
-    proofDigest,
-    issuedAt
-  };
+app.post("/api/webauthn/register/verify", async (req, res) => {
+  const ledger = loadLedger();
+  const expectedChallenge = ledger.webauthn.currentChallenge;
+  if (!expectedChallenge) return res.status(400).json({ error: "No active registration challenge" });
+
+  const verification = await verifyRegistrationResponse({
+    response: req.body,
+    expectedChallenge,
+    expectedOrigin: ORIGIN,
+    expectedRPID: RP_ID,
+    requireUserVerification: true,
+  });
+
+  if (!verification.verified || !verification.registrationInfo) {
+    return res.status(401).json({ error: "Passkey registration failed" });
+  }
+
+  const { credential } = verification.registrationInfo;
+  ledger.webauthn.credentials.push({
+    id: credential.id,
+    publicKey: Buffer.from(credential.publicKey).toString("base64url"),
+    counter: credential.counter,
+  });
+  ledger.webauthn.currentChallenge = null;
+  saveLedger(ledger);
+  res.json({ verified: true, credentialId: credential.id });
+});
+
+app.post("/api/webauthn/auth/options", async (req, res) => {
+  const ledger = loadLedger();
+  if (!ledger.webauthn.credentials.length) {
+    return res.status(400).json({ error: "Register a passkey first" });
+  }
+  const options = await generateAuthenticationOptions({
+    rpID: RP_ID,
+    userVerification: "required",
+    allowCredentials: ledger.webauthn.credentials.map((c) => ({ id: c.id, type: "public-key" })),
+  });
+  ledger.webauthn.currentChallenge = options.challenge;
+  saveLedger(ledger);
+  res.json(options);
+});
+
+app.post("/api/webauthn/auth/verify", async (req, res) => {
+  const ledger = loadLedger();
+  const expectedChallenge = ledger.webauthn.currentChallenge;
+  const cred = ledger.webauthn.credentials.find((c) => c.id === req.body?.id);
+  if (!expectedChallenge || !cred) {
+    return res.status(400).json({ error: "Invalid authentication challenge or credential" });
+  }
+
+  const verification = await verifyAuthenticationResponse({
+    response: req.body,
+    expectedChallenge,
+    expectedOrigin: ORIGIN,
+    expectedRPID: RP_ID,
+    requireUserVerification: true,
+    credential: {
+      id: cred.id,
+      publicKey: new Uint8Array(Buffer.from(cred.publicKey, "base64url")),
+      counter: cred.counter,
+    },
+  });
+
+  if (!verification.verified) {
+    return res.status(401).json({ error: "Biometric verification failed" });
+  }
+
+  cred.counter = verification.authenticationInfo.newCounter;
+  ledger.webauthn.currentChallenge = null;
+
+  const challengeId = "WEBAUTHN-" + crypto.randomBytes(6).toString("hex").toUpperCase();
+  const issuedAt = new Date().toISOString();
+  const proofDigest = sha256(`${ledger.consignment.sessionId}|${cred.id}|${challengeId}|${issuedAt}`);
+  const record = { challengeId, credentialId: cred.id, proofDigest, issuedAt };
 
   ledger.livenessChecks.push(record);
   saveLedger(ledger);
@@ -99,7 +182,7 @@ app.post("/api/receipts/sign", (req, res) => {
   const ledger = loadLedger();
   const check = ledger.livenessChecks.find((c) => c.challengeId === challengeId);
   if (!check) {
-    return res.status(400).json({ error: "Valid liveness challengeId is required before signing" });
+    return res.status(400).json({ error: "Valid WebAuthn challengeId is required before signing" });
   }
 
   const signedAt = new Date().toISOString();
@@ -119,9 +202,9 @@ app.post("/api/receipts/sign", (req, res) => {
       "1x Luxury Designer Bag",
       "1x Customized T-Shirt",
       "1x Engagement Ring",
-      "1x Marriage Certificate"
+      "1x Marriage Certificate",
     ],
-    prevHash
+    prevHash,
   };
 
   const chainHash = sha256(JSON.stringify(payload));
@@ -139,19 +222,17 @@ app.post("/api/claims", (req, res) => {
   const ledger = loadLedger();
   const latestReceipt = ledger.receipts[ledger.receipts.length - 1] || null;
   const submittedAt = new Date().toISOString();
-  const withinWindow = latestReceipt
-    ? new Date(submittedAt) <= new Date(latestReceipt.disputeDeadline)
-    : true;
+  const withinWindow = latestReceipt ? new Date(submittedAt) <= new Date(latestReceipt.disputeDeadline) : true;
 
   const claim = {
     claimId: "CLM-" + crypto.randomBytes(5).toString("hex").toUpperCase(),
     manifestRef: ledger.consignment.manifestRef,
     sealRef: ledger.consignment.sealRef,
     receiptToken: receiptToken || (latestReceipt ? latestReceipt.token : null),
-    notes: (typeof notes === "string" && notes.trim()) ? notes.trim() : "No discrepancies reported.",
+    notes: typeof notes === "string" && notes.trim() ? notes.trim() : "No discrepancies reported.",
     within72HourWindow: withinWindow,
     escalationTier: "Tier 1 Direct Mitigation (10 business days)",
-    submittedAt
+    submittedAt,
   };
 
   ledger.claims.push(claim);
@@ -160,5 +241,5 @@ app.post("/api/claims", (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Bigihit portal backend listening on http://localhost:${PORT}`);
+  console.log(`Bigihit portal backend listening on ${ORIGIN}`);
 });
